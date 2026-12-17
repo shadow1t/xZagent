@@ -55,22 +55,24 @@ class ScannedFile:
     lang: str
 
 
-def scan(root, no_default_skips=False, extra_ignores=None):
-    """Walk root and return indexable text files.
+def walk_filtered(root, no_default_skips=False, extra_ignores=None, allow_default_dirs=()):
+    """Walk root yielding (dirpath, filenames) while honoring .gitignore, .xzagentignore,
+    extra_ignores, and default noise skips.
 
-    Honors .gitignore (in every visited directory) plus, from the project root,
-    a .xzagentignore file (same gitignore syntax), and additional one-off
-    ``extra_ignores`` patterns (gitignore syntax, e.g. ['nomad/', '*.g.dart']).
-
-    Unless ``no_default_skips=True``, built-in NOISE is skipped by name:
-    temp/debug probe files (tmp_*, *_bak.*), minified bundles (*.min.js),
-    lockfiles, log files, and framework artifact folders such as migrations/
-    or __snapshots__/ (re-include with a '!pattern' negation in .xzagentignore).
+    allow_default_dirs may name DEFAULT_IGNORE_DIRS entries (e.g. 'migrations')
+    that should still be visited unless explicitly ignored by .gitignore,
+    .xzagentignore, or extra_ignores. '.xzagent' is always skipped.
     """
     root = os.path.abspath(root)
     matcher = GitignoreMatcher()
-    results = []
     extra_ignores = list(extra_ignores or [])
+    allow = set(allow_default_dirs or ())
+
+    def _default_dir_skip(name):
+        if name == ".xzagent":
+            return True
+        return not no_default_skips and name not in allow and _ignored_name(name)
+
     for dirpath, dirnames, filenames in os.walk(root):
         gi = os.path.join(dirpath, ".gitignore")
         if os.path.isfile(gi):
@@ -85,18 +87,40 @@ def scan(root, no_default_skips=False, extra_ignores=None):
                 matcher.add_gitignore(root, "\n".join(extra_ignores))
         dirnames[:] = [
             d for d in dirnames
-            if not (
-                ((no_default_skips is False and _ignored_name(d))
+            if d != ".xzagent" and not (
+                (_default_dir_skip(d)
                  or matcher.is_ignored(root, os.path.join(dirpath, d), True))
                 and not matcher.is_negation_override(root, os.path.join(dirpath, d), True)
             )
         ]
+        kept = []
         for fn in filenames:
             full = os.path.join(dirpath, fn)
             ignores_it = ((no_default_skips is False and (_ignored_name(fn) or _noise_file(fn)))
                           or matcher.is_ignored(root, full, False))
             if ignores_it and not matcher.is_negation_override(root, full, False):
                 continue
+            kept.append(fn)
+        yield dirpath, kept
+
+
+def scan(root, no_default_skips=False, extra_ignores=None):
+    """Walk root and return indexable text files.
+
+    Honors .gitignore (in every visited directory) plus, from the project root,
+    a .xzagentignore file (same gitignore syntax), and additional one-off
+    ``extra_ignores`` patterns (gitignore syntax, e.g. ['nomad/', '*.g.dart']).
+
+    Unless ``no_default_skips=True``, built-in NOISE is skipped by name:
+    temp/debug probe files (tmp_*, *_bak.*), minified bundles (*.min.js),
+    lockfiles, log files, and framework artifact folders such as migrations/
+    or __snapshots__/ (re-include with a '!pattern' negation in .xzagentignore).
+    """
+    root = os.path.abspath(root)
+    results = []
+    for dirpath, filenames in walk_filtered(root, no_default_skips=no_default_skips, extra_ignores=extra_ignores):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
             if os.path.basename(full) in SPECIAL_FILES:
                 ext = SPECIAL_FILES[os.path.basename(full)]
             else:

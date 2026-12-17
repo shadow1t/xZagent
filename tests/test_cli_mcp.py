@@ -309,7 +309,8 @@ class TestSetupGlobalClients(unittest.TestCase):
         with open(self._cfg_path(), encoding="utf-8") as fh:
             entry = json.load(fh)["mcpServers"]["xzagent"]
         self.assertEqual(entry["args"], ["serve", os.path.abspath(self.projA)])
-        self.assertTrue(entry["command"].endswith("ctxp"))
+        cmd_stem = os.path.splitext(os.path.basename(entry["command"]))[0].lower()
+        self.assertEqual(cmd_stem, "ctxp")
         self.assertIn("never in a commit", out)
 
     def test_second_project_gets_its_own_key(self):

@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import json
 import os
 import shutil
@@ -98,25 +99,27 @@ def cmd_update(args):
 def cmd_index(args):
     t0 = time.perf_counter()
     root, db, con = _open_db(args)
-    dt = time.perf_counter() - t0
-    n = con.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
-    if color_enabled():
-        print("%s%s%s%s%s%s%s" % (
-            paint("\u2714", GREEN), paint(" Indexed ", WHITE),
-            paint("%d files" % n, GREEN, bold=True), paint(" in ", WHITE),
-            paint("%.2fs" % dt, GREEN, bold=True), paint("  \u2192  ", GRAY),
-            paint(db, GRAY)))
-    else:
-        print("Indexed %d files -> %s" % (n, db))
+    with closing(con):
+        dt = time.perf_counter() - t0
+        n = con.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
+        if color_enabled():
+            print("%s%s%s%s%s%s%s" % (
+                paint("\u2714", GREEN), paint(" Indexed ", WHITE),
+                paint("%d files" % n, GREEN, bold=True), paint(" in ", WHITE),
+                paint("%.2fs" % dt, GREEN, bold=True), paint("  \u2192  ", GRAY),
+                paint(db, GRAY)))
+        else:
+            print("Indexed %d files -> %s" % (n, db))
     return 0
 
 
 def cmd_map(args):
     root, db, con = _open_db(args)
-    per_dir = getattr(args, "per_dir", 25)
-    if getattr(args, "full", False) or not per_dir:
-        per_dir = None
-    out = repo_map(con, max_per_dir=per_dir)
+    with closing(con):
+        per_dir = getattr(args, "per_dir", 25)
+        if getattr(args, "full", False) or not per_dir:
+            per_dir = None
+        out = repo_map(con, max_per_dir=per_dir)
     if getattr(args, "output", None):
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(out)
@@ -129,107 +132,109 @@ def cmd_map(args):
 def cmd_ask(args):
     _justify_root_and_main(args, "query")
     root, db, con = _open_db(args)
-    top = args.top or 0
-    ranked = rank_files(
-        con, args.query,
-        top_k=top,
-        pattern=getattr(args, "pattern", None),
-        only_lang=getattr(args, "lang", None),
-        only_exts=getattr(args, "only_ext", None),
-        exclude_exts=getattr(args, "skip_ext", None),
-        exclude_dirs=getattr(args, "skip_dirs", None),
-        only_dirs=getattr(args, "only_dirs", None),
-        recent_bias=getattr(args, "recent", False),
-        no_tests=getattr(args, "no_tests", False),
-    )
-    if not ranked:
-        print("No matching files.")
-        return 0
-    if color_enabled():
-        total_files = con.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
-        print("%s%s" % (
-            paint("\u2714 %d most relevant files" % len(ranked), GREEN, bold=True),
-            paint(" (out of %d)" % total_files, GRAY)))
-        import shutil
+    with closing(con):
+        top = args.top or 0
+        ranked = rank_files(
+            con, args.query,
+            top_k=top,
+            pattern=getattr(args, "pattern", None),
+            only_lang=getattr(args, "lang", None),
+            only_exts=getattr(args, "only_ext", None),
+            exclude_exts=getattr(args, "skip_ext", None),
+            exclude_dirs=getattr(args, "skip_dirs", None),
+            only_dirs=getattr(args, "only_dirs", None),
+            recent_bias=getattr(args, "recent", False),
+            no_tests=getattr(args, "no_tests", False),
+        )
+        if not ranked:
+            print("No matching files.")
+            return 0
+        if color_enabled():
+            total_files = con.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
+            print("%s%s" % (
+                paint("\u2714 %d most relevant files" % len(ranked), GREEN, bold=True),
+                paint(" (out of %d)" % total_files, GRAY)))
+            import shutil
 
-        from .tui import clip_left, clip_right, display_width, pad_to
-        cols = max((shutil.get_terminal_size().columns or 80) - 1, 40)
-        bar_w = 12
-        path_w = min(max(display_width(p) for p, _s, _r in ranked),
-                     max(20, cols - bar_w - 24))
-        hi, lo = ranked[0][1], ranked[-1][1]
-        span = (hi - lo) or 1.0
-        for i, (path, score, reasons) in enumerate(ranked, 1):
-            frac = (score - lo) / span if len(ranked) > 1 else 1.0
-            frac = max(frac, 0.08)
-            fixed = 4 + path_w + 2 + bar_w
-            tail = ""
-            avail = cols - fixed - 2
-            if avail >= 8:
-                tail = paint("  " + clip_right(", ".join(reasons[:3]), avail), GRAY)
-            print("%s%s%s%s%s%s" % (
-                paint("%2d" % i, CYAN, bold=True), paint("  ", WHITE),
-                pad_to(paint(clip_left(path, path_w), WHITE, bold=True), path_w),
-                paint("  ", WHITE), bar(frac, bar_w), tail))
-    else:
-        for path, score, reasons in ranked:
-            print("%.2f  %s  (%s)" % (score, path, ", ".join(reasons[:3])))
+            from .tui import clip_left, clip_right, display_width, pad_to
+            cols = max((shutil.get_terminal_size().columns or 80) - 1, 40)
+            bar_w = 12
+            path_w = min(max(display_width(p) for p, _s, _r in ranked),
+                         max(20, cols - bar_w - 24))
+            hi, lo = ranked[0][1], ranked[-1][1]
+            span = (hi - lo) or 1.0
+            for i, (path, score, reasons) in enumerate(ranked, 1):
+                frac = (score - lo) / span if len(ranked) > 1 else 1.0
+                frac = max(frac, 0.08)
+                fixed = 4 + path_w + 2 + bar_w
+                tail = ""
+                avail = cols - fixed - 2
+                if avail >= 8:
+                    tail = paint("  " + clip_right(", ".join(reasons[:3]), avail), GRAY)
+                print("%s%s%s%s%s%s" % (
+                    paint("%2d" % i, CYAN, bold=True), paint("  ", WHITE),
+                    pad_to(paint(clip_left(path, path_w), WHITE, bold=True), path_w),
+                    paint("  ", WHITE), bar(frac, bar_w), tail))
+        else:
+            for path, score, reasons in ranked:
+                print("%.2f  %s  (%s)" % (score, path, ", ".join(reasons[:3])))
     return 0
 
 
 def cmd_find(args):
     _justify_root_and_main(args, "pattern")
     root, db, con = _open_db(args)
-    recent = bool(getattr(args, "recent", False))
-    common = {
-        "exclude_exts": getattr(args, "skip_ext", None),
-        "exclude_dirs": getattr(args, "skip_dirs", None),
-        "only_dirs": getattr(args, "only_dirs", None),
-        "only_exts": getattr(args, "only_ext", None),
-    }
-    if recent and not args.pattern:
-        rows = recently_modified(con, count=args.top or 15, **common)
-    else:
-        # Pattern search also scans the disk for noise-skipped files
-        # (tmp_*, *.min.js, lockfiles, ...) the indexer never ingested:
-        # find is explicit targeting, so named matches must show up.
-        rows = find_matching(
-            con,
-            pattern=args.pattern,
-            lang=getattr(args, "lang", None),
-            ext=getattr(args, "ext", None),
-            symbol=getattr(args, "symbol", None),
-            recent=recent,
-            top=None,
-            no_tests=getattr(args, "no_tests", False),
-            **common,
-        )
-        if args.pattern and not getattr(args, "symbol", None):
-            # the disk pass can walk a whole big tree: keep the console
-            # alive with a live counter, exactly like the index build does
-            prog = Progress()
-            prog.start()
-            try:
-                disk_rows = find_on_disk(
-                    root,
-                    pattern=args.pattern,
-                    lang=getattr(args, "lang", None),
-                    ext=getattr(args, "ext", None),
-                    no_tests=getattr(args, "no_tests", False),
-                    extra_ignores=_split_skips(getattr(args, "skip", None)),
-                    no_default_skips=(True if getattr(args, "index_all", None)
-                                      else (False if getattr(args, "default_skips", None) else None)),
-                    progress=prog.update if prog.enabled else None,
-                    **common,
-                )
-            finally:
-                prog.finish()
-            have = {r["path"] for r in rows}
-            rows += [r for r in disk_rows if r["path"] not in have]
-            if recent:
-                rows.sort(key=lambda x: -x["mtime"])
-        if args.top:
-            rows = rows[:args.top]
+    with closing(con):
+        recent = bool(getattr(args, "recent", False))
+        common = {
+            "exclude_exts": getattr(args, "skip_ext", None),
+            "exclude_dirs": getattr(args, "skip_dirs", None),
+            "only_dirs": getattr(args, "only_dirs", None),
+            "only_exts": getattr(args, "only_ext", None),
+        }
+        if recent and not args.pattern:
+            rows = recently_modified(con, count=args.top or 15, **common)
+        else:
+            # Pattern search also scans the disk for noise-skipped files
+            # (tmp_*, *.min.js, lockfiles, ...) the indexer never ingested:
+            # find is explicit targeting, so named matches must show up.
+            rows = find_matching(
+                con,
+                pattern=args.pattern,
+                lang=getattr(args, "lang", None),
+                ext=getattr(args, "ext", None),
+                symbol=getattr(args, "symbol", None),
+                recent=recent,
+                top=None,
+                no_tests=getattr(args, "no_tests", False),
+                **common,
+            )
+            if args.pattern and not getattr(args, "symbol", None):
+                # the disk pass can walk a whole big tree: keep the console
+                # alive with a live counter, exactly like the index build does
+                prog = Progress()
+                prog.start()
+                try:
+                    disk_rows = find_on_disk(
+                        root,
+                        pattern=args.pattern,
+                        lang=getattr(args, "lang", None),
+                        ext=getattr(args, "ext", None),
+                        no_tests=getattr(args, "no_tests", False),
+                        extra_ignores=_split_skips(getattr(args, "skip", None)),
+                        no_default_skips=(True if getattr(args, "index_all", None)
+                                          else (False if getattr(args, "default_skips", None) else None)),
+                        progress=prog.update if prog.enabled else None,
+                        **common,
+                    )
+                finally:
+                    prog.finish()
+                have = {r["path"] for r in rows}
+                rows += [r for r in disk_rows if r["path"] not in have]
+                if recent:
+                    rows.sort(key=lambda x: -x["mtime"])
+            if args.top:
+                rows = rows[:args.top]
     if not rows:
         print("No matching files.")
         return 0
@@ -257,7 +262,8 @@ def cmd_find(args):
 def cmd_pack(args):
     _justify_root_and_main(args, "query")
     root, db, con = _open_db(args)
-    text = build_pack(con, root, args.query, top_k=args.top)
+    with closing(con):
+        text = build_pack(con, root, args.query, top_k=args.top)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -277,11 +283,12 @@ def cmd_pack(args):
 def cmd_graph(args):
     _justify_root_and_main(args, "symbol")
     root, db, con = _open_db(args)
-    if args.symbol:
-        print(json.dumps(call_graph(con, args.symbol), indent=2))
-    else:
-        for n in neighbors(con, args.path):
-            print("%s %s %s" % (n["kind"], n["other"], n.get("label") or ""))
+    with closing(con):
+        if args.symbol:
+            print(json.dumps(call_graph(con, args.symbol), indent=2))
+        else:
+            for n in neighbors(con, args.path):
+                print("%s %s %s" % (n["kind"], n["other"], n.get("label") or ""))
     return 0
 
 
@@ -311,11 +318,12 @@ def cmd_schema(args):
         sys.stdout.write(format_schema(rows))
         return 0
     root, db, con = _open_db(args)
-    rows = [
-        {"name": r["name"], "source": r["source"],
-         "columns": _json.loads(r["columns"]), "fks": _json.loads(r["fks"])}
-        for r in con.execute("SELECT name, source, columns, fks FROM db_tables").fetchall()
-    ]
+    with closing(con):
+        rows = [
+            {"name": r["name"], "source": r["source"],
+             "columns": _json.loads(r["columns"]), "fks": _json.loads(r["fks"])}
+            for r in con.execute("SELECT name, source, columns, fks FROM db_tables").fetchall()
+        ]
     rows = rows_filter(rows)
     if getattr(args, "html", None):
         from .schema import schema_html

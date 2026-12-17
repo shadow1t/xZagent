@@ -20,9 +20,14 @@ BEFORE reading files manually. Full details: `docs/USAGE.md`.
    you read or edit it.
 6. `call_graph` — where a symbol is defined, who calls it, what it references.
 7. `neighbors` — files importing/calling a given file (blast radius before edit).
-8. `context_pack` — ready-to-paste markdown pack (relevant files + map +
-   excerpts) for a task.
-9. `db_schema` — tables, columns, foreign keys from the project's DB sources.
+8. `context_pack` — ready-to-paste markdown pack (matched outlines, linked
+   neighbors, and targeted line-numbered excerpts) for a task; auto-excludes
+   tests unless the task mentions tests or `no_tests: false`, caps total
+   excerpt budget (`max_total_chars: 24000`), and omits `repo_map` unless
+   `include_map: true`.
+9. `db_schema` — tables, columns, foreign keys (deduplicated and capped at
+   `limit: 50` by default; filter with `table`, `source`, `exclude`, `names_only: true`,
+   `limit: 0`, or live `pg_dsn`).
 
 ## Targeting and filter parameters
 

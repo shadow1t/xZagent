@@ -106,18 +106,22 @@ def parse_sql_schema(text):
 
 def read_sqlite_schema(path):
     tables = {}
+    con = None
     try:
         con = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3f"), uri=True)
         names = [r[0] for r in con.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
         for n in names:
-            cols = [r[1] for r in con.execute('PRAGMA table_info("%s")' % n)]
+            qname = n.replace('"', '""')
+            cols = [r[1] for r in con.execute('PRAGMA table_info("%s")' % qname)]
             fks = [{"column": r[3], "ref_table": r[2]}
-                   for r in con.execute('PRAGMA foreign_key_list("%s")' % n)]
+                   for r in con.execute('PRAGMA foreign_key_list("%s")' % qname)]
             tables[n] = {"columns": cols, "fks": fks}
-        con.close()
     except Exception:
         pass
+    finally:
+        if con is not None:
+            con.close()
     return tables
 
 
@@ -4770,13 +4774,16 @@ def fetch_postgres_schema(dsn):
     raise RuntimeError("Need psycopg (pip install psycopg) or psql on PATH, or use: pg_dump --schema-only")
 
 
-def collect_db_schema(root, scanned_files):
+def collect_db_schema(root, scanned_files, no_default_skips=False, extra_ignores=None):
     """Return list of {name, source, columns, fks} from .sql files and SQLite DBs.
 
-    Django migration files are parsed even though migrations/ folders are
-    (by default) excluded from general indexing as framework noise: they are
-    skipped for code search, but still feed schema intelligence here.
+    Honors .gitignore, .xzagentignore, extra_ignores, and default noise
+    exclusions via walk_filtered. Django migration files are still parsed even
+    though migrations/ folders are excluded from general code search (unless
+    explicitly ignored by .gitignore, .xzagentignore, or extra_ignores).
     """
+    from .scanner import walk_filtered
+
     out = []
     seen = set()
 
@@ -4803,15 +4810,19 @@ def collect_db_schema(root, scanned_files):
                         push(tname, f.path, t)
             except OSError:
                 pass
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {".git", "node_modules", ".xzagent"}]
+    for dirpath, filenames in walk_filtered(
+        root,
+        no_default_skips=no_default_skips,
+        extra_ignores=extra_ignores,
+        allow_default_dirs=("migrations",),
+    ):
         for fn in filenames:
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             if fn.lower().endswith(DB_EXTS):
                 for tname, t in read_sqlite_schema(full).items():
                     push(tname, rel, t)
-            elif fn.endswith(".py") and rel != "__init__.py" and "migrations" in rel.split("/"):
+            elif fn.endswith(".py") and fn != "__init__.py" and "migrations" in rel.split("/"):
                 try:
                     with open(full, encoding="utf-8", errors="ignore") as fh:
                         for tname, t in parse_django_migrations(fh.read()).items():
@@ -4819,6 +4830,105 @@ def collect_db_schema(root, scanned_files):
                 except OSError:
                     pass
     return out
+
+
+def _schema_source_rank(src):
+    low = src.lower()
+    return (
+        1 if "backup" in low else 0,
+        1 if "migrations/" in low else 0,
+        0 if low.endswith(".sql") else 1,
+        len(src),
+        src,
+    )
+
+
+def _match_table_name(name, patterns):
+    low = name.lower()
+    for p in patterns:
+        pl = p.lower()
+        if any(ch in pl for ch in "*?["):
+            import fnmatch as _fnmatch
+            if _fnmatch.fnmatch(low, pl):
+                return True
+        elif pl in low:
+            return True
+    return False
+
+
+def query_db_schema(con, table=None, source=None, exclude=None,
+                    dedupe=True, names_only=False, limit=50, pg_dsn=None):
+    """Query, filter, deduplicate, and bound DB schema rows for agent tools."""
+    import json as _json
+    from .find import parse_csv
+
+    if pg_dsn:
+        tables = fetch_postgres_schema(pg_dsn)
+        rows = [
+            {"name": n, "source": "postgresql", "columns": t["columns"], "fks": t["fks"]}
+            for n, t in sorted(tables.items())
+        ]
+    else:
+        rows = [
+            {"name": r["name"], "source": r["source"],
+             "columns": _json.loads(r["columns"]), "fks": _json.loads(r["fks"])}
+            for r in con.execute("SELECT name, source, columns, fks FROM db_tables ORDER BY name, source").fetchall()
+        ]
+
+    rows = filter_schema_rows(rows, parse_csv(source), parse_csv(exclude))
+    table_pats = parse_csv(table)
+    if table_pats:
+        rows = [r for r in rows if _match_table_name(r["name"], table_pats)]
+
+    if dedupe:
+        rows.sort(key=lambda r: (r["name"].lower(), _schema_source_rank(r["source"])))
+        deduped = []
+        seen_sig = set()
+        for r in rows:
+            sig = (
+                r["name"],
+                tuple(r["columns"]),
+                tuple((fk.get("column"), fk.get("ref_table")) for fk in r["fks"]),
+            )
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            deduped.append(r)
+        rows = deduped
+    else:
+        rows.sort(key=lambda r: (r["name"].lower(), r["source"]))
+
+    sources = sorted({r["source"] for r in rows})
+    total = len(rows)
+    cap = 50 if limit is None else int(limit)
+    truncated = cap > 0 and total > cap
+    sliced = rows[:cap] if cap > 0 else rows
+
+    if names_only:
+        items = [
+            {
+                "name": r["name"],
+                "source": r["source"],
+                "column_count": len(r["columns"]),
+                "fk_count": len(r["fks"]),
+            }
+            for r in sliced
+        ]
+    else:
+        items = sliced
+
+    if truncated or names_only:
+        res = {
+            "total_tables": total,
+            "shown": len(items),
+            "truncated": truncated,
+            "sources": sources[:20],
+            "tables": items,
+        }
+        if truncated:
+            res["hint"] = "Filter with table='...', source='...', exclude='...', names_only=true, or limit=0."
+        return res
+    return items
 
 
 def format_schema(rows):

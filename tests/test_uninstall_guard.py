@@ -209,7 +209,8 @@ class TestUninstall(unittest.TestCase):
         self.assertIn("cancelled", printed)
         self.assertIn("untouched", printed)
 
-    def test_success_line_and_pip_command(self):
+    @mock.patch("xzagent.selfupdate._needs_handoff", return_value=False)
+    def test_success_line_and_pip_command(self, _h):
         calls, runner = self._runner()
         rm = []
         rc, printed = _run_module(
@@ -223,7 +224,8 @@ class TestUninstall(unittest.TestCase):
         self.assertIn("pip install git+https://github.com/shadow1t/xZagent.git",
                       printed)
 
-    def test_purge_removes_config(self):
+    @mock.patch("xzagent.selfupdate._needs_handoff", return_value=False)
+    def test_purge_removes_config(self, _h):
         calls, runner = self._runner()
         rm = []
         rc, printed = _run_module(
@@ -233,7 +235,8 @@ class TestUninstall(unittest.TestCase):
         self.assertEqual(rm, [1])         # purge: config dir removed
         self.assertIn("~/.xzagent", printed)
 
-    def test_pip_failure_reports_tail(self):
+    @mock.patch("xzagent.selfupdate._needs_handoff", return_value=False)
+    def test_pip_failure_reports_tail(self, _h):
         calls, runner = self._runner(rc=1, out="WARNING: skipping\nboom")
         rm = []
         rc, printed = _run_module(
@@ -250,6 +253,7 @@ class TestUninstall(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XZAGENT_UPDATE_HANDOFF": "1"}):
             rc, printed = _run_module(
                 uninst.uninstall, yes=True, runner=runner,
+                retire=lambda: False,
                 spawn_child=lambda spec: specs.append(spec))
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [])       # pip runs in the child, not here

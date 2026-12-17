@@ -96,7 +96,10 @@ def rank_files(con, query, top_k=10, graph_boost=True, pattern=None, only_lang=N
         return [w.lower() for w in words]
 
     def _word_hit(text, t):
-        return t.lower() in _words(text)
+        tl = t.lower()
+        if tl in _words(text):
+            return True
+        return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(tl) + r"(?![A-Za-z0-9_])", (text or "").lower()))
 
     for t in toks:
         for row in con.execute("SELECT path FROM files WHERE path LIKE ?", ("%" + t + "%",)).fetchall():

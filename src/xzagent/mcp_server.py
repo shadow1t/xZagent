@@ -1,15 +1,17 @@
 import json
 import os
 import sys
+import time
 
 from . import __version__
 
 from .find import find_matching
 from .graph import call_graph, neighbors
-from .index import connect, default_db_path, ensure_index
+from .index import connect, ensure_index
 from .map import repo_map
 from .packer import build_pack
 from .rank import rank_files
+from .schema import query_db_schema
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -129,20 +131,43 @@ TOOLS = [
     },
     {
         "name": "context_pack",
-        "description": "Full markdown context pack for a task: relevant files + repo map + excerpts.",
+        "description": "Smart markdown context pack: ranked files + matched symbol outlines + linked files + targeted line-numbered excerpts around matches (auto-excludes tests unless task mentions tests or no_tests=false; repo map off by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task": {"type": "string"},
                 "top_k": {"type": "integer", "default": 8},
+                "pattern": {"type": "string", "description": "Glob(s) candidate files must match"},
+                "only_lang": {"type": "string", "description": "Comma-separated languages to keep"},
+                "only_dirs": {"type": "string", "description": "Comma-separated directory names files MUST live under"},
+                "only_ext": {"type": "string", "description": "Comma-separated extensions files MUST have"},
+                "skip_ext": {"type": "string", "description": "Comma-separated extensions to skip"},
+                "skip_dirs": {"type": "string", "description": "Comma-separated directory names to skip"},
+                "recent": {"type": "boolean", "default": False, "description": "Prefer recently modified files"},
+                "no_tests": {"type": "boolean", "description": "Exclude test files (auto-enabled unless task mentions tests)"},
+                "include_map": {"type": "boolean", "default": False, "description": "Include full repo_map tree (off by default to save tokens)"},
+                "include_links": {"type": "boolean", "default": True, "description": "Include all linked import/call neighbor paths per file"},
+                "max_chars": {"type": "integer", "default": 4000, "description": "Max excerpt characters per file (0 = unlimited)"},
+                "max_total_chars": {"type": "integer", "default": 24000, "description": "Total excerpt character budget across all files (0 = unlimited)"},
             },
             "required": ["task"],
         },
     },
     {
         "name": "db_schema",
-        "description": "Database schema: tables, columns, and foreign-key relations (from .sql files and SQLite DBs in the project).",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Database schema (tables, columns, foreign keys) with deduplication and token-safe limits. Filter by table name or source before expanding.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "table": {"type": "string", "description": "Comma-separated table name substrings or globs: 'account_*,users'"},
+                "source": {"type": "string", "description": "Comma-separated source path substrings to keep: 'schema.sql,company_6'"},
+                "exclude": {"type": "string", "description": "Comma-separated source path substrings to drop: 'backups,migrations'"},
+                "dedupe": {"type": "boolean", "default": True, "description": "Collapse identical table schemas across multiple DB files"},
+                "names_only": {"type": "boolean", "default": False, "description": "Return only table names, sources, and column/FK counts"},
+                "limit": {"type": "integer", "default": 50, "description": "Max tables returned (0 = unlimited)"},
+                "pg_dsn": {"type": "string", "description": "Optional live PostgreSQL DSN to inspect instead of indexed files"},
+            },
+        },
     },
 ]
 
@@ -172,12 +197,30 @@ def _arg(args, *names, default=""):
 
 
 class Server:
-    def __init__(self, root, db_path=None):
+    def __init__(self, root, db_path=None, refresh_interval=2.0):
         self.root = os.path.abspath(root)
-        self.db = ensure_index(self.root, db_path)
+        self.db_path = db_path
+        self.db = ensure_index(self.root, self.db_path)
         self.con = connect(self.db)
+        self._refresh_interval = refresh_interval
+        self._last_check = time.monotonic()
+
+    def close(self):
+        if self.con is not None:
+            self.con.close()
+            self.con = None
+
+    def _refresh_if_needed(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_check) < self._refresh_interval:
+            return
+        self.close()
+        self.db = ensure_index(self.root, self.db_path, force=force)
+        self.con = connect(self.db)
+        self._last_check = time.monotonic()
 
     def call(self, name, args):
+        self._refresh_if_needed()
         if name == "repo_map":
             per_dir = int(args.get("per_dir", 25) or 0) or None
             return repo_map(self.con, max_per_dir=per_dir, include_files_list=bool(args.get("files", False)))
@@ -236,59 +279,87 @@ class Server:
             path = normalize_path(self.root, _arg(args, "path", "file_path", "file"))
             return json.dumps(neighbors(self.con, path), indent=2)
         if name == "context_pack":
-            return build_pack(self.con, self.root, _arg(args, "task", "query"), top_k=int(args.get("top_k", 8)))
+            max_chars = 4000 if args.get("max_chars") is None else int(args.get("max_chars"))
+            max_total = 24000 if args.get("max_total_chars") is None else int(args.get("max_total_chars"))
+            include_links = True if args.get("include_links") is None else bool(args.get("include_links"))
+            no_tests = None if args.get("no_tests") is None else bool(args.get("no_tests"))
+            return build_pack(
+                self.con, self.root, _arg(args, "task", "query"),
+                top_k=int(args.get("top_k", 8)),
+                max_chars_per_file=max_chars,
+                max_total_chars=max_total,
+                include_map=bool(args.get("include_map", False)),
+                include_links=include_links,
+                pattern=args.get("pattern"),
+                only_lang=args.get("only_lang"),
+                only_dirs=args.get("only_dirs"),
+                only_exts=args.get("only_ext"),
+                exclude_exts=args.get("skip_ext"),
+                exclude_dirs=args.get("skip_dirs"),
+                recent_bias=bool(args.get("recent", False)),
+                no_tests=no_tests,
+            )
         if name == "db_schema":
-            rows = [
-                {"name": r["name"], "source": r["source"],
-                 "columns": json.loads(r["columns"]), "fks": json.loads(r["fks"])}
-                for r in self.con.execute("SELECT name, source, columns, fks FROM db_tables").fetchall()
-            ]
-            return json.dumps(rows, indent=2)
+            limit = 50 if args.get("limit") is None else int(args.get("limit"))
+            dedupe = True if args.get("dedupe") is None else bool(args.get("dedupe"))
+            return json.dumps(query_db_schema(
+                self.con,
+                table=_arg(args, "table", "pattern", default=None),
+                source=_arg(args, "source", "only", default=None),
+                exclude=args.get("exclude"),
+                dedupe=dedupe,
+                names_only=bool(args.get("names_only", False)),
+                limit=limit,
+                pg_dsn=_arg(args, "pg_dsn", "pg", default=None),
+            ), indent=2)
         raise ValueError("unknown tool: %s" % name)
 
 
 def serve(root, db_path=None):
     """Minimal MCP stdio server (newline-delimited JSON-RPC 2.0)."""
     server = Server(root, db_path)
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "id" not in msg:
-            continue
-        method = msg.get("method", "")
-        try:
-            if method == "initialize":
-                result = {
-                    "protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL_VERSION),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "xzagent", "version": __version__},
-                }
-            elif method == "ping":
-                result = {}
-            elif method == "tools/list":
-                result = {"tools": TOOLS}
-            elif method == "tools/call":
-                params = msg.get("params", {})
-                result = {
-                    "content": [{"type": "text", "text": server.call(params.get("name", ""), params.get("arguments", {}))}],
-                    "isError": False,
-                }
-            else:
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "id" not in msg:
+                continue
+            method = msg.get("method", "")
+            try:
+                if method == "initialize":
+                    result = {
+                        "protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL_VERSION),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "xzagent", "version": __version__},
+                    }
+                elif method == "ping":
+                    result = {}
+                elif method == "tools/list":
+                    result = {"tools": TOOLS}
+                elif method == "tools/call":
+                    params = msg.get("params", {})
+                    result = {
+                        "content": [{"type": "text", "text": server.call(params.get("name", ""), params.get("arguments", {}))}],
+                        "isError": False,
+                    }
+                else:
+                    resp = {"jsonrpc": "2.0", "id": msg["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+                    continue
+            except Exception as exc:
                 resp = {"jsonrpc": "2.0", "id": msg["id"],
-                        "error": {"code": -32601, "message": "Method not found"}}
+                        "error": {"code": -32603, "message": str(exc)}}
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
                 continue
-        except Exception as exc:
-            resp = {"jsonrpc": "2.0", "id": msg["id"],
-                    "error": {"code": -32603, "message": str(exc)}}
-            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
             sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
-        sys.stdout.flush()
+    finally:
+        server.close()

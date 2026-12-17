@@ -3,15 +3,27 @@ import re
 
 _PY_CANDIDATE_EXTS = (".py",)
 _JS_CANDIDATE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_GENERIC_CALL_NAMES = frozenset({
+    "__init__", "__str__", "__repr__", "__len__", "__iter__", "__next__",
+    "__enter__", "__exit__", "get", "set", "keys", "values", "items",
+    "append", "extend", "pop", "push", "clear", "copy", "join", "split",
+    "strip", "trim", "replace", "format", "toString", "valueOf", "forEach",
+    "indexOf", "includes", "len", "str", "int", "float", "bool", "dict",
+    "tuple", "print", "range", "enumerate", "zip", "sorted", "any", "all",
+    "min", "max", "sum",
+})
+_MAX_CALL_DEFINERS = 10
+_MAX_CALL_CALLERS = 50
+_MAX_CALL_PRODUCT = 150
 
 
-def _try_candidates(base_no_ext, exts, is_dir_pkg=False):
+def _try_candidates(base_no_ext, exts, is_dir_pkg=False, dir_entry="__init__"):
     for ext in exts:
         if os.path.isfile(base_no_ext + ext):
             return base_no_ext + ext
     if is_dir_pkg:
         for ext in exts:
-            init = os.path.join(base_no_ext, "__init__" + ext)
+            init = os.path.join(base_no_ext, dir_entry + ext)
             if os.path.isfile(init):
                 return init
     return None
@@ -38,17 +50,40 @@ def resolve_python_import(root, from_file, module):
     return os.path.relpath(hit, root).replace(os.sep, "/") if hit else None
 
 
-def resolve_js_import(root, from_file, spec):
-    if not spec.startswith("."):
-        return None
-    base_dir = os.path.dirname(os.path.join(root, from_file))
-    base = os.path.normpath(os.path.join(base_dir, spec))
-    if not base.startswith(os.path.abspath(root)):
+def _resolve_js_base(root_abs, base):
+    root_nc = os.path.normcase(root_abs)
+    base_nc = os.path.normcase(base)
+    if base_nc != root_nc and not base_nc.startswith(root_nc + os.sep):
         return None
     if os.path.isfile(base):
-        return os.path.relpath(base, root).replace(os.sep, "/")
-    hit = _try_candidates(base, _JS_CANDIDATE_EXTS, is_dir_pkg=True)
-    return os.path.relpath(hit, root).replace(os.sep, "/") if hit else None
+        return os.path.relpath(base, root_abs).replace(os.sep, "/")
+    hit = _try_candidates(base, _JS_CANDIDATE_EXTS, is_dir_pkg=True, dir_entry="index")
+    return os.path.relpath(hit, root_abs).replace(os.sep, "/") if hit else None
+
+
+def resolve_js_import(root, from_file, spec):
+    root_abs = os.path.abspath(root)
+    if spec.startswith("."):
+        base_dir = os.path.dirname(os.path.join(root_abs, from_file))
+        base = os.path.normpath(os.path.join(base_dir, spec))
+        return _resolve_js_base(root_abs, base)
+    if spec.startswith(("@/", "~/")) or spec.startswith("src/"):
+        sub = spec[2:] if spec.startswith(("@/", "~/")) else spec
+        cur = os.path.dirname(os.path.join(root_abs, from_file))
+        while True:
+            candidates = (
+                (os.path.join(cur, sub),)
+                if spec.startswith("src/")
+                else (os.path.join(cur, "src", sub), os.path.join(cur, sub))
+            )
+            for cand in candidates:
+                hit = _resolve_js_base(root_abs, os.path.normpath(cand))
+                if hit:
+                    return hit
+            if os.path.normpath(cur) == root_abs or os.path.dirname(cur) == cur:
+                break
+            cur = os.path.dirname(cur)
+    return None
 
 
 def resolve_dart_import(root, from_file, spec, all_paths):
@@ -93,19 +128,41 @@ def resolve_import(root, from_file, module, lang, all_paths):
 
 def build_edges(con, root):
     """Persist import edges (file->file) and call edges (file->file, label=symbol)."""
+    seen = set()
+
+    def add_edge(src, dst, kind, label):
+        key = (src, dst, kind, label)
+        if dst and dst != src and key not in seen:
+            seen.add(key)
+            con.execute("INSERT INTO edges VALUES (?,?,?,?)", key)
+
     all_paths = {r["path"] for r in con.execute("SELECT path FROM files").fetchall()}
     rows = con.execute("SELECT f.path, f.lang, i.module FROM imports i JOIN files f ON f.path = i.file").fetchall()
     for row in rows:
         target = resolve_import(root, row["path"], row["module"], row["lang"], all_paths)
-        if target and target != row["path"]:
-            con.execute("INSERT INTO edges VALUES (?,?,?,?)", (row["path"], target, "import", row["module"]))
+        add_edge(row["path"], target, "import", row["module"])
+
     func_files = {}
     for row in con.execute("SELECT file, name FROM symbols WHERE kind='function'").fetchall():
         func_files.setdefault(row["name"], set()).add(row["file"])
+    call_files = {}
     for row in con.execute("SELECT file, name FROM symbols WHERE kind='call'").fetchall():
-        for target in func_files.get(row["name"], ()):
-            if target != row["file"]:
-                con.execute("INSERT INTO edges VALUES (?,?,?,?)", (row["file"], target, "call", row["name"]))
+        call_files.setdefault(row["name"], set()).add(row["file"])
+    for name, callers in call_files.items():
+        if name in _GENERIC_CALL_NAMES:
+            continue
+        definers = func_files.get(name)
+        if not definers:
+            continue
+        if (
+            len(definers) > _MAX_CALL_DEFINERS
+            or len(callers) > _MAX_CALL_CALLERS
+            or len(definers) * len(callers) > _MAX_CALL_PRODUCT
+        ):
+            continue
+        for caller in callers:
+            for target in definers:
+                add_edge(caller, target, "call", name)
     con.commit()
 
 
